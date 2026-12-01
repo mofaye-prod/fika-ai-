@@ -282,6 +282,11 @@ body {
   margin-top: 18px;
 }
 
+/* A wrapper for the phone header strip; invisible to layout elsewhere. */
+.live-head {
+  display: contents;
+}
+
 .live-status {
   font-size: 15px;
   line-height: 1.55;
@@ -407,6 +412,7 @@ body {
 }
 
 .board {
+  position: relative;
   border: 2px solid var(--ink);
   border-radius: 8px;
   background: var(--board);
@@ -415,6 +421,33 @@ body {
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+}
+
+/* Shown when an entry lands while the reader has scrolled up. */
+.board-new {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 18px;
+  border: none;
+  border-radius: 99px;
+  background: var(--accent);
+  color: var(--paper);
+  font-family: var(--body);
+  font-size: 14px;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(27, 36, 48, 0.18);
+}
+
+.board-new:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
 }
 
 .board-head {
@@ -799,6 +832,8 @@ body {
     grid-template-columns: 1fr;
     gap: 44px;
     align-items: start;
+    /* stacked rows shouldn't spread out to fill a tall screen */
+    align-content: start;
     padding: 32px 0;
   }
 
@@ -839,6 +874,141 @@ body {
   .action {
     align-items: stretch;
     text-align: center;
+  }
+
+  /* Teacher session: the board is the screen. The page stops scrolling;
+     the board fills what's left and scrolls on its own, with the persona
+     as a one-line strip above and End pinned below. */
+  .fika.fika-board {
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+    padding-top: 18px;
+    padding-bottom: max(16px, env(safe-area-inset-bottom));
+  }
+
+  .fika-board .topbar {
+    padding-bottom: 12px;
+  }
+
+  .stage-board {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+    min-height: 0;
+    padding: 14px 0 0;
+  }
+
+  /* Here the page scrolls inside the board, so the ruled lines and the
+     margin line must scroll with the writing ("local"); the absolutely
+     placed margin element would stop at the first screenful. */
+  .stage-board .board-page {
+    --margin-x: 42px;
+    background-image:
+      linear-gradient(
+        to right,
+        transparent var(--margin-x),
+        rgba(31, 58, 95, 0.25) var(--margin-x),
+        rgba(31, 58, 95, 0.25) calc(var(--margin-x) + 1px),
+        transparent calc(var(--margin-x) + 1px)
+      ),
+      repeating-linear-gradient(
+        to bottom,
+        transparent,
+        transparent 31px,
+        var(--rule-line) 31px,
+        var(--rule-line) 32px
+      );
+    background-attachment: local;
+  }
+
+  .stage-board .board-margin {
+    display: none;
+  }
+
+  .stage-board .live {
+    display: contents;
+  }
+
+  .stage-board .live-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .stage-board .live-head .name-row {
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .stage-board .live-head .mark {
+    width: 34px;
+    height: 34px;
+  }
+
+  .stage-board .live-head .display {
+    font-size: 30px;
+    white-space: nowrap;
+  }
+
+  .stage-board .live-head .micro {
+    margin-left: auto;
+    white-space: nowrap;
+  }
+
+  /* language and mode are already in the top bar */
+  .stage-board .live-ctx,
+  .stage-board .wave,
+  .stage-board .live-status {
+    display: none;
+  }
+
+  .stage-board .board {
+    order: 1;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .stage-board .live .cta {
+    order: 2;
+    flex-shrink: 0;
+    margin-top: 0;
+  }
+
+  .stage-board .live .error {
+    order: 3;
+    flex-shrink: 0;
+  }
+}
+
+/* Phones: give the board's text the width instead of the margin. */
+@media (max-width: 480px) {
+  .fika {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  .board-head {
+    padding: 10px 16px;
+  }
+
+  .board-margin {
+    left: 30px;
+  }
+
+  .stage-board .board-page {
+    --margin-x: 30px;
+  }
+
+  .entry {
+    padding: 14px 16px 14px 44px;
+  }
+
+  .board-empty {
+    padding: 22px 16px 22px 44px;
   }
 }
 

@@ -30,6 +30,7 @@ const USE_CLOUD = Boolean(CONNECT_URL);
 const LANGUAGES = [
   { code: "en", label: "English" },
   { code: "fr", label: "Français" },
+  { code: "es", label: "Español" },
 ];
 
 const MODES = [
@@ -41,6 +42,7 @@ const MODES = [
 const PERSONA_NAMES = {
   en: { female: "Maya", male: "Theo" },
   fr: { female: "Margot", male: "Philippe" },
+  es: { female: "Lucía", male: "Iker" },
 };
 
 // one line of character, shown under the name before a session starts
@@ -49,6 +51,8 @@ const PERSONA_BLURBS = {
   Philippe: "Marseille. Dry sense of humor, opinions about football.",
   Maya: "Chicago. Curious, will follow a tangent anywhere.",
   Theo: "Manchester. Easy-going, talks about music and food.",
+  "Lucía": "Mexico City. Warm, teases you, tells you about her week.",
+  Iker: "Madrid by way of Bilbao. Dry humor, will argue with you.",
 };
 
 const STATUS_TEXT = {
@@ -282,12 +286,61 @@ function BoardEntry({ entry, isLatest, index }) {
 }
 
 /** The ruled page the entries live on. */
+// Within this many px of the bottom counts as "reading the latest".
+const BOARD_PIN_SLACK = 24;
+
 function Board({ entries, subject }) {
   const endRef = useRef(null);
+  const pageRef = useRef(null);
+  // Following the newest entry. Cleared when the user scrolls up.
+  const pinnedRef = useRef(true);
+  // True while our own smooth scroll is moving the page, so its scroll
+  // events aren't mistaken for the user scrolling away.
+  const autoRef = useRef(false);
+  const [hasNew, setHasNew] = useState(false);
+
+  const atBottom = (el) =>
+    el.scrollHeight - el.scrollTop - el.clientHeight < BOARD_PIN_SLACK;
+
+  const scrollToEnd = useCallback(() => {
+    const el = pageRef.current;
+    if (!el) return;
+    pinnedRef.current = true;
+    autoRef.current = true;
+    setHasNew(false);
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    el.scrollTo({ top: el.scrollHeight, behavior: reduce ? "auto" : "smooth" });
+  }, []);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [entries.length]);
+    const el = pageRef.current;
+    if (!el || entries.length === 0) return;
+    // When the page itself doesn't scroll (desktop, where the board grows
+    // with the page), keep the old behaviour: bring the end into view.
+    // The slack absorbs the few px the entries' tilt adds to scrollHeight.
+    if (el.scrollHeight - el.clientHeight < BOARD_PIN_SLACK) {
+      endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+      return;
+    }
+    if (pinnedRef.current) scrollToEnd();
+    else setHasNew(true);
+  }, [entries.length, scrollToEnd]);
+
+  const onScroll = () => {
+    const el = pageRef.current;
+    if (atBottom(el)) {
+      pinnedRef.current = true;
+      autoRef.current = false;
+      setHasNew(false);
+    } else if (!autoRef.current) {
+      pinnedRef.current = false;
+    }
+  };
+
+  // Any direct input means the user is steering, even mid auto-scroll.
+  const onUserInput = () => {
+    autoRef.current = false;
+  };
 
   return (
     <div className="board">
@@ -307,7 +360,15 @@ function Board({ entries, subject }) {
         {subject && <span className="hand board-subject">{subject}</span>}
       </div>
 
-      <div className="board-page">
+      <div
+        className="board-page"
+        ref={pageRef}
+        onScroll={onScroll}
+        onWheel={onUserInput}
+        onTouchStart={onUserInput}
+        onPointerDown={onUserInput}
+        onKeyDown={onUserInput}
+      >
         <div className="board-margin" />
         {entries.length === 0 ? (
           <div className="board-empty hand">
@@ -325,6 +386,22 @@ function Board({ entries, subject }) {
         )}
         <div ref={endRef} />
       </div>
+
+      {hasNew && (
+        <button className="board-new" onClick={scrollToEnd}>
+          New on the board
+          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+            <path
+              d="M6 2v8M2.5 6.5L6 10l3.5-3.5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </button>
+      )}
     </div>
   );
 }
@@ -819,7 +896,7 @@ export default function App() {
     );
    
    return (
-    <div className="fika">
+    <div className={`fika ${isConnected && showBoard ? "fika-board" : ""}`}>
       <audio ref={audioRef} autoPlay playsInline />
 
     <header className="topbar">
@@ -903,14 +980,19 @@ export default function App() {
           className={`stage ${showBoard ? "stage-board" : showMentions ? "stage-mentions" : "stage-live"}`}
         >
           <section className="live rise d1">
-            <div className="name-row">
-              <SpeakerMark name={personaName} size={showBoard ? 62 : 72} className="breathe" />
-              <h1 className="display">{personaName}</h1>
+            {/* No box of its own on desktop; the header strip on phones. */}
+            <div className="live-head">
+              <div className="name-row">
+                <SpeakerMark name={personaName} size={showBoard ? 62 : 72} className="breathe" />
+                <h1 className="display">{personaName}</h1>
+              </div>
+              <span className="micro">
+                <span className="live-ctx">
+                  {languageLabel} · {modeLabel} ·{" "}
+                </span>
+                {botSpeaking ? "speaking" : userSpeaking ? "listening" : "waiting"}
+              </span>
             </div>
-            <span className="micro">
-              {languageLabel} · {modeLabel} ·{" "}
-              {botSpeaking ? "speaking" : userSpeaking ? "listening" : "waiting"}
-            </span>
 
             <div
               className={`wave ${botSpeaking ? "is-bot" : ""} ${userSpeaking ? "is-user" : ""}`}

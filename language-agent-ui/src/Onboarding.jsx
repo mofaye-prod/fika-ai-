@@ -19,6 +19,7 @@ const LEVELS = [
 const ONB_LANGS = [
   { id: "fr", label: "Français" },
   { id: "en", label: "English" },
+  { id: "es", label: "Español" },
 ];
 
 function Tick({ on }) {

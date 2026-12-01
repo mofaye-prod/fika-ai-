@@ -11,6 +11,7 @@ const LEVELS = ["A1", "A2", "B1", "B2", "C1"];
 const LANGS = [
   { id: "fr", label: "Français" },
   { id: "en", label: "English" },
+  { id: "es", label: "Español" },
 ];
 const MODES = [
   { id: "friend", label: "Friend" },
