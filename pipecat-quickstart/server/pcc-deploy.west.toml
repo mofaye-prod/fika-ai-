@@ -1,0 +1,7 @@
+agent_name = "fika"
+secret_set = "fika-secrets"
+region = "us-west"
+agent_profile = "agent-1x"
+
+[scaling]
+    min_agents = 0

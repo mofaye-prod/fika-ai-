@@ -21,6 +21,7 @@ Run the bot using::
 import os
 
 import random
+import time
 
 import aiohttp
 import json
@@ -29,7 +30,8 @@ from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.frames.frames import LLMRunFrame
+from pipecat.frames.frames import BotSpeakingFrame, LLMRunFrame, UserSpeakingFrame
+from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -96,6 +98,38 @@ class Session:
         self.board = []
         self.mentions = []
         self.board_subject = None
+        # Monotonic so wall-clock adjustments can't skew the duration.
+        self.started_at = time.monotonic()
+        # Last time anyone was speaking. When the pipeline dies of idle
+        # timeout, the session really ended here, not at shutdown.
+        self.last_activity_at = self.started_at
+        self.ended_by_idle_timeout = False
+        # Set by save_session() before its first await, so the disconnect
+        # handler and the shutdown path can't both write a row.
+        self.saved = False
+
+    def duration_seconds(self):
+        end = (
+            self.last_activity_at
+            if self.ended_by_idle_timeout
+            else time.monotonic()
+        )
+        return round(end - self.started_at)
+
+class ActivityObserver(BaseObserver):
+    """Stamps session.last_activity_at whenever someone is speaking.
+
+    Uses the same frames the worker's idle timer watches, so "last activity"
+    means exactly what the idle timeout means by it.
+    """
+
+    def __init__(self, session):
+        super().__init__()
+        self._session = session
+
+    async def on_push_frame(self, data: FramePushed):
+        if isinstance(data.frame, (UserSpeakingFrame, BotSpeakingFrame)):
+            self._session.last_activity_at = time.monotonic()
 
 # ---------------------------------------------------------------------------
 # Who the persona is: identity and speaking rules, shared by every mode.
@@ -1017,8 +1051,14 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
             enable_metrics=True,
             enable_usage_metrics=True,
         ),
-        observers=[],
+        observers=[ActivityObserver(session)],
     )
+
+    @worker.event_handler("on_idle_timeout")
+    async def on_idle_timeout(worker):
+        # No await here: the flag must be set before the cancel this
+        # triggers reaches the save in run_bot's finally.
+        session.ended_by_idle_timeout = True
    
     remembered = recent_recap_lines(session.user_id, session.language)
     returning = has_history(session.user_id, session.language)
@@ -1043,9 +1083,13 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
     async def on_client_connected(transport, client):
         logger.info("Client connected")
 
-    @transport.event_handler("on_client_disconnected")
-    async def on_client_disconnected(transport, client):
-        logger.info("Client disconnected")
+    async def save_session(reason):
+        """Write this conversation's row to `sessions`, at most once."""
+        if session.saved:
+            return
+        session.saved = True
+        duration = session.duration_seconds()
+        logger.info(f"Saving session ({reason}), {duration}s")
         recap = await make_recap(context.messages, session.language)
         try:
             supabase.table("sessions").insert({
@@ -1059,15 +1103,29 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
                     "entries": session.board,
                 },
                 "mentions": session.mentions,
+                "duration_seconds": duration,
             }).execute()
         except Exception as e:
             logger.error(f"Failed to save session to Supabase: {e}")
+
+    @transport.event_handler("on_client_disconnected")
+    async def on_client_disconnected(transport, client):
+        logger.info("Client disconnected")
+        await save_session("client disconnected")
         await worker.cancel()
 
     runner = WorkerRunner(handle_sigint=False)
 
     await runner.add_workers(worker)
-    await runner.run()
+    try:
+        await runner.run()
+    finally:
+        # A closed tab never sends a disconnect; the pipeline just ends on
+        # idle timeout. Save here too — the flag makes it a no-op otherwise.
+        try:
+            await save_session("pipeline shutdown")
+        finally:
+            await aiohttp_session.close()
 
 
 async def bot(runner_args: RunnerArguments):
