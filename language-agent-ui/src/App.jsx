@@ -595,21 +595,43 @@ export default function App() {
     };
   }, [session]);
 
-  const getClient = useCallback(() => {
-    if (clientRef.current) return clientRef.current;
+  const resetCallState = useCallback(() => {
+    setConnectionState("idle");
+    setBotSpeaking(false);
+    setUserSpeaking(false);
+  }, []);
+
+  // Detach the current client and wait for it to fully disconnect. Clearing
+  // the ref first means its late callbacks are ignored (see isCurrent below).
+  const teardownClient = useCallback(async () => {
+    const client = clientRef.current;
+    if (!client) return;
+    clientRef.current = null;
+    await client.disconnect();
+  }, []);
+
+  // A fresh client per conversation: a PipecatClient stays "started" after
+  // its first session, so reusing one makes the next connect() throw.
+  const createClient = useCallback(() => {
+    // Callbacks from a client we've already replaced or torn down must not
+    // touch the UI — they'd clobber the state of the conversation after it.
+    const isCurrent = () => clientRef.current === client;
 
     const client = new PipecatClient({
       transport: USE_CLOUD ? new DailyTransport() : new SmallWebRTCTransport(),
       enableMic: true,
       enableCam: false,
       callbacks: {
-        onConnected: () => setConnectionState("connected"),
+        onConnected: () => {
+          if (isCurrent()) setConnectionState("connected");
+        },
         onDisconnected: () => {
-          setConnectionState("idle");
-          setBotSpeaking(false);
-          setUserSpeaking(false);
+          if (!isCurrent()) return;
+          clientRef.current = null;
+          resetCallState();
         },
         onTransportStateChanged: (state) => {
+          if (!isCurrent()) return;
           if (state === "connecting" || state === "authenticating") {
             setConnectionState("connecting");
           } else if (state === "disconnecting") {
@@ -640,6 +662,7 @@ export default function App() {
         },
         onError: (err) => {
           console.error(err);
+          if (!isCurrent()) return;
           setError(typeof err === "string" ? err : err?.message || "Something went wrong.");
           setConnectionState("idle");
         },
@@ -648,7 +671,7 @@ export default function App() {
 
     clientRef.current = client;
     return client;
-  }, []);
+  }, [resetCallState]);
 
   const handleConnect = useCallback(async () => {
     setError(null);
@@ -658,6 +681,17 @@ export default function App() {
       setMentions([]);
     }
     setConnectionState("connecting");
+
+    // Whatever the last client's state — ended, failed, or still live after
+    // an error — it must be fully gone before a new one starts.
+    try {
+      await teardownClient();
+    } catch (err) {
+      console.error("Couldn't disconnect the previous client:", err);
+      setError("Couldn't end the previous conversation. Please try again.");
+      setConnectionState("idle");
+      return;
+    }
 
     const settings = {
       language,
@@ -697,7 +731,7 @@ export default function App() {
       }
     }
 
-    const client = getClient();
+    const client = createClient();
     try {
       if (USE_CLOUD) {
         // Ask for the session here rather than using state: getSession refreshes
@@ -723,20 +757,39 @@ export default function App() {
     } catch (err) {
       console.error(err);
       setError(err?.message || "Couldn't reach the bot. Is it running?");
-      setConnectionState("idle");
+      // Release the half-started client (mic, transport) and drop it, so
+      // the next attempt starts clean. Only if it's still ours: a newer
+      // attempt may have replaced it meanwhile.
+      if (clientRef.current === client) {
+        try {
+          await teardownClient();
+        } catch (teardownErr) {
+          console.error("Couldn't disconnect the failed client:", teardownErr);
+        }
+      }
+      resetCallState();
     }
-  }, [getClient, language, gender, mode, session, profile]);
+  }, [createClient, teardownClient, resetCallState, language, gender, mode, session, profile]);
 
   const handleDisconnect = useCallback(async () => {
     setConnectionState("disconnecting");
-    await clientRef.current?.disconnect();
-  }, []);
+    try {
+      await teardownClient();
+    } catch (err) {
+      console.error(err);
+      setError("Couldn't end the conversation cleanly.");
+    }
+    // teardownClient detached the client, so its onDisconnected is ignored;
+    // reset here instead.
+    resetCallState();
+  }, [teardownClient, resetCallState]);
 
   useEffect(() => {
     return () => {
-      clientRef.current?.disconnect();
+      // Unmount: nothing to update, just release the call.
+      teardownClient().catch((err) => console.error(err));
     };
-  }, []);
+  }, [teardownClient]);
 
   const isConnected = connectionState === "connected";
   const isBusy = connectionState === "connecting" || connectionState === "disconnecting";
