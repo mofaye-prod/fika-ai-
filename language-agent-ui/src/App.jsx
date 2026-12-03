@@ -699,9 +699,8 @@ export default function App() {
       enableMic: true,
       enableCam: false,
       callbacks: {
-        onConnected: () => {
-          if (isCurrent()) setConnectionState("connected");
-        },
+        // Transport-connected isn't the bot being there: on Pipecat Cloud the
+        // agent may still be cold-starting. Stay "connecting" until "ready".
         onDisconnected: () => {
           if (!isCurrent()) return;
           clientRef.current = null;
@@ -709,8 +708,15 @@ export default function App() {
         },
         onTransportStateChanged: (state) => {
           if (!isCurrent()) return;
-          if (state === "connecting" || state === "authenticating") {
+          if (
+            state === "authenticating" ||
+            state === "authenticated" ||
+            state === "connecting" ||
+            state === "connected"
+          ) {
             setConnectionState("connecting");
+          } else if (state === "ready") {
+            setConnectionState("connected");
           } else if (state === "disconnecting") {
             setConnectionState("disconnecting");
           }
@@ -825,12 +831,28 @@ export default function App() {
           },
           body: JSON.stringify(settings),
         });
-        if (!res.ok) throw new Error(await res.text());
+        if (!res.ok) {
+          const text = await res.text();
+          // Rate limited: the server's message is written for the user.
+          if (res.status === 429) {
+            let message = "You've started a lot of conversations. Try again later.";
+            try {
+              message = JSON.parse(text).message || message;
+            } catch {
+              // not JSON — keep the fallback
+            }
+            throw new Error(message);
+          }
+          throw new Error(text);
+        }
         const { dailyRoom, dailyToken } = await res.json();
         await client.connect({ url: dailyRoom, token: dailyToken });
       } else {
         await client.connect({ connection_url: SERVER_URL });
       }
+      // connect() resolves once the bot says it's ready — the same moment
+      // as the "ready" transport state, in case that event was missed.
+      if (clientRef.current === client) setConnectionState("connected");
     } catch (err) {
       console.error(err);
       setError(err?.message || "Couldn't reach the bot. Is it running?");

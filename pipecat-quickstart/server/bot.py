@@ -89,9 +89,20 @@ class Session:
         # Deployed, settings arrive in the start request. Locally they come
         # from the /set-* endpoints, which is what the globals are for.
         body = body or {}
+        # Anyone signed in can put anything in the body. An unknown language
+        # or mode would be a missing config key and kill the agent at startup.
         self.language = body.get("language") or CURRENT_LANGUAGE
+        if self.language not in ("en", "fr", "es"):
+            logger.warning(f"Unknown language {self.language!r}; using 'en'")
+            self.language = "en"
         self.gender = body.get("gender") or CURRENT_GENDER
+        if self.gender not in ("female", "male"):
+            logger.warning(f"Unknown gender {self.gender!r}; using 'male'")
+            self.gender = "male"
         self.mode = body.get("mode") or CURRENT_MODE
+        if self.mode not in ("friend", "teacher"):
+            logger.warning(f"Unknown mode {self.mode!r}; using 'friend'")
+            self.mode = "friend"
         self.cefr = body.get("cefr_level") or CURRENT_CEFR
         self.age_range = body.get("age_range") or CURRENT_AGE_RANGE
         self.user_id = body.get("user_id") or CURRENT_USER_ID
