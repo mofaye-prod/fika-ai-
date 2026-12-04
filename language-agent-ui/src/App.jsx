@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from "react";
+import { SHOW_TEACHER } from "./flags";
 import { PipecatClient } from "@pipecat-ai/client-js";
 import { SmallWebRTCTransport } from "@pipecat-ai/small-webrtc-transport";
 import "./fika.css";
@@ -584,7 +585,6 @@ function Landing({ onSignIn }) {
 
       <div className="landing-bottom">
         <span className="landing-micro">A conversation, not a course</span>
-        <span className="landing-note">hello@fika.app</span>
       </div>
     </div>
   );
@@ -599,6 +599,9 @@ export default function App() {
   const [language, setLanguage] = useState("en");
   const [gender, setGender] = useState("female");
   const [mode, setMode] = useState("friend");
+  // With teacher mode hidden, every session is a friend session, whatever
+  // the stored mode or the local bot's settings say.
+  const activeMode = SHOW_TEACHER ? mode : "friend";
   const [error, setError] = useState(null);
   const [board, setBoard] = useState([]);
   const [mentions, setMentions] = useState([]);
@@ -779,7 +782,7 @@ export default function App() {
     const settings = {
       language,
       gender,
-      mode,
+      mode: activeMode,
       cefr_level: profile?.levels?.[language] ?? null,
       age_range: profile?.age_range ?? null,
       // IANA name, e.g. "Europe/Paris": the persona's sense of today and
@@ -802,7 +805,7 @@ export default function App() {
         await fetch(MODE_ENDPOINT, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode }),
+          body: JSON.stringify({ mode: activeMode }),
         });
         await fetch(USER_ENDPOINT, {
           method: "POST",
@@ -871,7 +874,7 @@ export default function App() {
       }
       resetCallState();
     }
-  }, [createClient, teardownClient, resetCallState, language, gender, mode, session, profile]);
+  }, [createClient, teardownClient, resetCallState, language, gender, activeMode, session, profile]);
 
   const handleDisconnect = useCallback(async () => {
     setConnectionState("disconnecting");
@@ -898,10 +901,10 @@ export default function App() {
   const locked = isConnected || isBusy;
 
   const personaName = PERSONA_NAMES[language][gender];
-  const modeLabel = MODES.find((m) => m.id === mode)?.label ?? "";
+  const modeLabel = MODES.find((m) => m.id === activeMode)?.label ?? "";
   const languageLabel = LANGUAGES.find((l) => l.code === language)?.label ?? "";
-  const showBoard = mode === "teacher";
-  const showMentions = mode === "friend";
+  const showBoard = activeMode === "teacher";
+  const showMentions = activeMode === "friend";
   
    if(!authReady) return <div className="fika" />;
    if (!session) return <Landing onSignIn={signInWithGoogle} />;
@@ -953,7 +956,7 @@ export default function App() {
             </div>
             <p className="blurb">{PERSONA_BLURBS[personaName]}</p>
             <p className="note mode-note">
-              {mode === "teacher"
+              {activeMode === "teacher"
                 ? `${personaName} will teach a short lesson and correct you as you go.`
                 : `Just a conversation — ${personaName} won't stop to correct you.`}
             </p>
@@ -979,15 +982,19 @@ export default function App() {
                 onChange={setGender}
                 disabled={locked}
               />
-              <hr className="rule" />
-              <ToggleRow
-                label="Mode"
-                note="applies to your next session"
-                options={MODES}
-                value={mode}
-                onChange={setMode}
-                disabled={locked}
-              />
+              {SHOW_TEACHER && (
+                <>
+                  <hr className="rule" />
+                  <ToggleRow
+                    label="Mode"
+                    note="applies to your next session"
+                    options={MODES}
+                    value={mode}
+                    onChange={setMode}
+                    disabled={locked}
+                  />
+                </>
+              )}
             </div>
 
             <div className="action">

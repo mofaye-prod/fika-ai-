@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { supabase } from "./supabase";
+import { SHOW_TEACHER } from "./flags";
 
 const AGE_RANGES = [
   { id: "18-24", label: "18–24" },
@@ -226,17 +227,19 @@ export default function Profile({
                 </button>
               ))}
             </div>
-            <div className="pro-chips">
-              {MODES.map((m) => (
-                <button
-                  key={m.id}
-                  className={`pro-chip ${profile.default_mode === m.id ? "on" : ""}`}
-                  onClick={() => patch({ default_mode: m.id })}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
+            {SHOW_TEACHER && (
+              <div className="pro-chips">
+                {MODES.map((m) => (
+                  <button
+                    key={m.id}
+                    className={`pro-chip ${profile.default_mode === m.id ? "on" : ""}`}
+                    onClick={() => patch({ default_mode: m.id })}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="pro-stat">
