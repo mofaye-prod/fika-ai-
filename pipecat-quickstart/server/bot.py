@@ -22,6 +22,8 @@ import os
 
 import random
 import time
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import json
@@ -75,6 +77,21 @@ CURRENT_CEFR = None
 CURRENT_USER_ID = None
 CURRENT_AGE_RANGE = None
 
+# The clock the persona lives on. ASSUMPTION, to revisit: nothing sends the
+# user's timezone yet, so unless the start request carries a "timezone" (an
+# IANA name like "Europe/Paris"), every user is treated as being in New York.
+DEFAULT_TIMEZONE = "America/New_York"
+
+
+def _zone(name):
+    """A ZoneInfo for an IANA name, or None if it's unknown or malformed."""
+    if not isinstance(name, str) or not name:
+        return None
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return None
+
 # What the persona wrote during this session. Reset when one starts, saved
 # when it ends — the panels are ephemeral in the browser, this is the record.
 class Session:
@@ -106,6 +123,28 @@ class Session:
         self.cefr = body.get("cefr_level") or CURRENT_CEFR
         self.age_range = body.get("age_range") or CURRENT_AGE_RANGE
         self.user_id = body.get("user_id") or CURRENT_USER_ID
+        # Memory is per persona, not per language: Margot and Philippe are
+        # different people. The name is what the prompt calls them.
+        self.persona = PERSONA_CONFIG[self.language][self.gender]["name"]
+        # The browser sends its IANA zone; anything unrecognised gets the
+        # New York assumption rather than an error.
+        self.tz = _zone(body.get("timezone"))
+        if self.tz is None and body.get("timezone"):
+            logger.warning(
+                f"Unknown timezone {body.get('timezone')!r}; using {DEFAULT_TIMEZONE}"
+            )
+        self.tz = self.tz or _zone(DEFAULT_TIMEZONE)
+        # Only if there is no zone database at all (tzdata is a dependency,
+        # so this shouldn't happen). A UTC clock would put the wrong time of
+        # day in the prompt, which is worse than none: the time line is left
+        # out, and UTC is used only for date arithmetic.
+        self.knows_local_time = self.tz is not None
+        if not self.knows_local_time:
+            logger.error("No timezone database; leaving the time out of the prompt")
+            self.tz = timezone.utc
+        # Wall-clock start, in the user's timezone: what "today" means for
+        # the prompt, the recap, and how old a memory is.
+        self.started_wall = datetime.now(self.tz)
         self.board = []
         self.mentions = []
         self.board_subject = None
@@ -688,6 +727,60 @@ MODE_CONFIG = {
 }
 
 
+# How the persona treats time. Added to every mode's behaviour: the person
+# is the same in friend and teacher mode, and so is the mistake.
+TIME_RULES = {
+    "en": (
+        "\n\n"
+        "TIME\n"
+        "- Never ask how something went if it hasn't happened yet. "
+        "Something the person says is coming up is wished well, not "
+        "asked about.\n"
+        "- A conversation lasts minutes. Nothing mentioned during it "
+        "as a future plan can have happened by the end of it.\n"
+        "- When returning to a past conversation, take account of how "
+        "long ago it was. Something from last night is fresh; "
+        "something from a month ago is asked about differently, if at "
+        "all.\n"
+        "- An upcoming item is only worth asking about once its date "
+        "has passed."
+    ),
+    "fr": (
+        "\n\n"
+        "LE TEMPS\n"
+        "- Ne demande jamais comment quelque chose s'est passé si ça "
+        "n'a pas encore eu lieu. Ce que la personne annonce comme à "
+        "venir, tu lui souhaites que ça se passe bien, tu ne lui en "
+        "demandes pas des nouvelles.\n"
+        "- Une conversation dure quelques minutes. Rien de ce qui y "
+        "est évoqué comme un projet à venir ne peut avoir eu lieu "
+        "avant la fin.\n"
+        "- Quand tu reviens sur une conversation passée, tiens compte "
+        "du temps écoulé. Quelque chose d'hier soir est encore frais ; "
+        "quelque chose d'il y a un mois s'aborde autrement, si on "
+        "l'aborde.\n"
+        "- Une chose à venir ne vaut la peine d'être demandée qu'une "
+        "fois sa date passée."
+    ),
+    "es": (
+        "\n\n"
+        "EL TIEMPO\n"
+        "- Nunca preguntes qué tal fue algo si todavía no ha pasado. "
+        "Si la persona dice que algo está por venir, le deseas que le "
+        "vaya bien; no le preguntas por ello.\n"
+        "- Una conversación dura unos minutos. Nada de lo que se "
+        "mencione en ella como un plan futuro puede haber pasado "
+        "antes de que termine.\n"
+        "- Cuando retomes una conversación anterior, ten en cuenta "
+        "cuánto tiempo ha pasado. Algo de anoche está fresco; algo de "
+        "hace un mes se pregunta de otra manera, si es que se "
+        "pregunta.\n"
+        "- Solo vale la pena preguntar por algo pendiente una vez que "
+        "ha pasado su fecha."
+    ),
+}
+
+
 # ---------------------------------------------------------------------------
 # The board (teacher) and the mentions list (friend).
 #
@@ -1016,6 +1109,12 @@ PERSONA_CONFIG = {
 }
 
 
+# Recall is keyed by persona name alone (no language filter), so two personas
+# sharing a name would share a memory. Fail at import, not in production.
+_PERSONA_NAMES = [p["name"] for by_gender in PERSONA_CONFIG.values() for p in by_gender.values()]
+assert len(set(_PERSONA_NAMES)) == len(_PERSONA_NAMES), "persona names must be unique"
+
+
 @app.post("/set-persona")
 async def set_persona(request: Request):
     """Let the frontend choose which friend persona the next session should use."""
@@ -1085,21 +1184,27 @@ RETURNING_OPENING = {
         "You already know this person. Do NOT introduce yourself, do not say "
         "your own name, and do not greet them as if this were the first time. "
         "Greet them the way you'd greet someone you talk to regularly, and "
-        "open by picking up exactly ONE thing you remember about them, as a "
-        "question. Never list what you remember."
+        "open by picking up exactly ONE thing you remember about them. Ask "
+        "how it went only if it has already happened; if it's still coming "
+        "up, wish them well or ask about it in the future tense, never as if "
+        "it's over. Never list what you remember."
     ),
     "fr": (
         "Tu connais déjà cette personne. Ne te présente PAS, ne dis pas ton "
         "nom, et ne la salue pas comme si c'était la première fois. Salue-la "
         "comme quelqu'un à qui tu parles régulièrement, et commence en "
-        "reprenant UNE seule chose dont tu te souviens, sous forme de "
-        "question. N'énumère jamais ce dont tu te souviens."
+        "reprenant UNE seule chose dont tu te souviens. Demande comment ça "
+        "s'est passé seulement si ça a déjà eu lieu ; si c'est encore à venir, "
+        "souhaite-lui que ça se passe bien ou parles-en au futur, jamais comme "
+        "si c'était fini. N'énumère jamais ce dont tu te souviens."
     ),
     "es": (
         "Ya conoces a esta persona. NO te presentes, no digas tu nombre, y no "
         "la saludes como si fuera la primera vez. Salúdala como a alguien con "
         "quien hablas a menudo, y empieza retomando UNA sola cosa que "
-        "recuerdes de ella, en forma de pregunta. Nunca enumeres lo que "
+        "recuerdes de ella. Pregúntale qué tal fue solo si ya ha pasado; si "
+        "todavía está por venir, deséale que le vaya bien o pregúntale en "
+        "futuro, nunca como si ya hubiera pasado. Nunca enumeres lo que "
         "recuerdas."
     ),
 }
@@ -1154,31 +1259,75 @@ OPENERS = {
 
 RECAP_CLIENT = AsyncAnthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
 
+# Filled with .format(today=..., today_iso=...): the conversation's date, so
+# "tomorrow" can be turned into a real date. The JSON keys and the two kind
+# values stay in English in every language; the parser reads them.
 RECAP_INSTRUCTION = {
     "en": (
         "Below is a conversation you just had with someone you talk with in "
-        "English. Write at most three short lines worth remembering for next "
-        "time — about them, not about grammar: places, plans, people, what "
-        "they liked, what they were putting off. Six to ten words each, in "
-        "your own voice. Reply with a JSON array of strings and nothing else. "
+        "English. It took place on {today} ({today_iso}).\n"
+        "Write at most three short items worth remembering for next time — "
+        "about them, not about grammar: places, plans, people, what they "
+        "liked, what they were putting off. Six to ten words each, in your "
+        "own voice.\n"
+        "Each item is one of two kinds:\n"
+        "- \"happened\": something that has already happened, or is simply "
+        "true about them.\n"
+        "- \"upcoming\": something they said is still to come. Give the date "
+        "it's expected as YYYY-MM-DD, worked out from the conversation's "
+        "date: \"tomorrow\" said on 2026-12-03 means 2026-12-04, \"this "
+        "weekend\" means the coming Saturday. If they gave no date at all, "
+        "use null.\n"
+        "Nothing mentioned as a plan during the conversation has happened by "
+        "its end: it stays upcoming.\n"
+        "Reply with a JSON array and nothing else, like this:\n"
+        "[{{\"kind\": \"happened\", \"text\": \"...\"}}, "
+        "{{\"kind\": \"upcoming\", \"text\": \"...\", \"due\": \"YYYY-MM-DD\"}}]\n"
         "If nothing is worth keeping, reply []."
     ),
     "fr": (
         "Voici une conversation que tu viens d'avoir avec quelqu'un à qui tu "
-        "parles en français. Écris au maximum trois courtes lignes à retenir "
-        "pour la prochaine fois — sur la personne, pas sur la grammaire : des "
-        "lieux, des projets, des gens, ce qui lui a plu, ce qu'elle repousse. "
-        "Six à dix mots chacune, dans ta propre voix. Réponds uniquement par "
-        "un tableau JSON de chaînes. Si rien ne mérite d'être retenu, réponds []."
+        "parles en français. Elle a eu lieu le {today} ({today_iso}).\n"
+        "Écris au maximum trois courts éléments à retenir pour la prochaine "
+        "fois — sur la personne, pas sur la grammaire : des lieux, des "
+        "projets, des gens, ce qui lui a plu, ce qu'elle repousse. Six à dix "
+        "mots chacun, dans ta propre voix.\n"
+        "Chaque élément est de l'un de ces deux types :\n"
+        "- \"happened\" : quelque chose qui a déjà eu lieu, ou qui est "
+        "simplement vrai à son sujet.\n"
+        "- \"upcoming\" : quelque chose qu'elle a dit être à venir. Donne la "
+        "date prévue au format AAAA-MM-JJ, calculée à partir de la date de la "
+        "conversation : « demain » dit le 2026-12-03, c'est 2026-12-04 ; « ce "
+        "week-end », c'est le samedi qui vient. Si elle n'a donné aucune "
+        "date, mets null.\n"
+        "Rien de ce qui est évoqué comme un projet pendant la conversation "
+        "n'a eu lieu avant la fin : ça reste à venir.\n"
+        "Réponds uniquement par un tableau JSON, comme ceci :\n"
+        "[{{\"kind\": \"happened\", \"text\": \"...\"}}, "
+        "{{\"kind\": \"upcoming\", \"text\": \"...\", \"due\": \"AAAA-MM-JJ\"}}]\n"
+        "Si rien ne mérite d'être retenu, réponds []."
     ),
     "es": (
         "Aquí tienes una conversación que acabas de tener con alguien con "
-        "quien hablas en español. Escribe como máximo tres líneas cortas que "
-        "valga la pena recordar para la próxima vez — sobre la persona, no "
-        "sobre gramática: lugares, planes, gente, lo que le gustó, lo que "
-        "está dejando para después. De seis a diez palabras cada una, con tu "
-        "propia voz. Responde únicamente con un array JSON de cadenas. Si "
-        "nada merece la pena, responde []."
+        "quien hablas en español. Fue el {today} ({today_iso}).\n"
+        "Escribe como máximo tres elementos cortos que valga la pena recordar "
+        "para la próxima vez — sobre la persona, no sobre gramática: lugares, "
+        "planes, gente, lo que le gustó, lo que está dejando para después. De "
+        "seis a diez palabras cada uno, con tu propia voz.\n"
+        "Cada elemento es de uno de estos dos tipos:\n"
+        "- \"happened\": algo que ya ha pasado, o que simplemente es cierto "
+        "sobre la persona.\n"
+        "- \"upcoming\": algo que dijo que todavía está por venir. Da la "
+        "fecha prevista en formato AAAA-MM-DD, calculada a partir de la fecha "
+        "de la conversación: «mañana» dicho el 2026-12-03 es 2026-12-04; «este "
+        "fin de semana» es el sábado que viene. Si no dio ninguna fecha, pon "
+        "null.\n"
+        "Nada de lo que se mencione como un plan durante la conversación ha "
+        "pasado antes de que termine: sigue estando por venir.\n"
+        "Responde únicamente con un array JSON, así:\n"
+        "[{{\"kind\": \"happened\", \"text\": \"...\"}}, "
+        "{{\"kind\": \"upcoming\", \"text\": \"...\", \"due\": \"AAAA-MM-DD\"}}]\n"
+        "Si nada merece la pena, responde []."
     ),
 }
 
@@ -1186,25 +1335,210 @@ MEMORY_BLOCK = {
     "en": (
         "\n\nWHAT YOU REMEMBER\n"
         "From your past conversations with this person:\n{lines}\n"
-        "- Open by picking up exactly ONE of these, as a question. Never list "
-        "them, never recite them back, and never say you wrote anything down. "
-        "If none of them fit the moment, ask something new instead."
+        "- Open by picking up exactly ONE of these. If it has already "
+        "happened — including something upcoming whose date has now passed "
+        "— ask how it went. If it's still coming up, wish them well or ask "
+        "about it in the future tense (\"are you ready for...?\"), never as "
+        "if it's over. Never list them, never recite them back, and never say "
+        "you wrote anything down. If none of them fit the moment, ask "
+        "something new instead."
     ),
     "fr": (
         "\n\nCE DONT TU TE SOUVIENS\n"
         "De tes conversations précédentes avec cette personne :\n{lines}\n"
-        "- Commence en reprenant UNE seule de ces choses, sous forme de "
-        "question. Ne les énumère jamais, ne les récite pas, et ne dis jamais "
-        "que tu as noté quelque chose. Si aucune ne colle, pose autre chose."
+        "- Commence en reprenant UNE seule de ces choses. Si elle a déjà eu "
+        "lieu — y compris une chose à venir dont la date est passée — demande "
+        "comment ça s'est passé. Si elle est encore à venir, souhaite-lui que "
+        "ça se passe bien ou parles-en au futur (« t'es prêt(e) pour... ? »), "
+        "jamais comme si c'était fini. Ne les énumère jamais, ne les récite "
+        "pas, et ne dis jamais que tu as noté quelque chose. Si aucune ne "
+        "colle, pose autre chose."
     ),
     "es": (
         "\n\nLO QUE RECUERDAS\n"
         "De tus conversaciones anteriores con esta persona:\n{lines}\n"
-        "- Empieza retomando UNA sola de estas cosas, en forma de pregunta. "
+        "- Empieza retomando UNA sola de estas cosas. Si ya ha pasado — "
+        "incluido algo pendiente cuya fecha ya pasó — pregúntale qué tal fue. "
+        "Si todavía está por venir, deséale que le vaya bien o pregúntale en "
+        "futuro («¿estás listo/a para...?»), nunca como si ya hubiera pasado. "
         "Nunca las enumeres, no las recites, y nunca digas que apuntaste "
         "algo. Si ninguna encaja, pregunta otra cosa."
     ),
 }
+
+# ---------------------------------------------------------------------------
+# Dates, spoken the way each language says them. Not locale-based: the
+# container's locale is whatever the base image has.
+# ---------------------------------------------------------------------------
+
+WEEKDAYS = {
+    "en": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"],
+    "fr": ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"],
+    "es": ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"],
+}
+
+MONTHS = {
+    "en": ["January", "February", "March", "April", "May", "June", "July",
+           "August", "September", "October", "November", "December"],
+    "fr": ["janvier", "février", "mars", "avril", "mai", "juin", "juillet",
+           "août", "septembre", "octobre", "novembre", "décembre"],
+    "es": ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
+           "agosto", "septiembre", "octubre", "noviembre", "diciembre"],
+}
+
+DAY_MONTH = {
+    "en": "{month} {day}",
+    "fr": "{day} {month}",
+    "es": "{day} de {month}",
+}
+
+PART_OF_DAY = {
+    "en": {"morning": "in the morning", "afternoon": "in the afternoon",
+           "evening": "in the evening", "night": "at night"},
+    "fr": {"morning": "le matin", "afternoon": "l'après-midi",
+           "evening": "le soir", "night": "la nuit"},
+    "es": {"morning": "por la mañana", "afternoon": "por la tarde",
+           "evening": "a última hora de la tarde", "night": "por la noche"},
+}
+
+TIME_BLOCK = {
+    "en": "\n\nRIGHT NOW\nFor the person you're talking to, it is {weekday}, {date}, {year}, {part}.",
+    "fr": "\n\nEN CE MOMENT\nPour la personne à qui tu parles, on est {weekday} {date} {year}, {part}.",
+    "es": "\n\nAHORA MISMO\nPara la persona con quien hablas, es {weekday}, {date} de {year}, {part}.",
+}
+
+# How long ago something was said, and how far off something upcoming is.
+AGO = {
+    "en": {"today": "earlier today", "yesterday": "yesterday", "days": "{n} days ago",
+           "weeks": "{n} weeks ago", "months": "{n} months ago"},
+    "fr": {"today": "plus tôt aujourd'hui", "yesterday": "hier", "days": "il y a {n} jours",
+           "weeks": "il y a {n} semaines", "months": "il y a {n} mois"},
+    "es": {"today": "hoy mismo", "yesterday": "ayer", "days": "hace {n} días",
+           "weeks": "hace {n} semanas", "months": "hace {n} meses"},
+}
+
+DUE = {
+    "en": {"passed": "that date has passed", "today": "that's today, still ahead",
+           "tomorrow": "that's tomorrow", "days": "in {n} days"},
+    "fr": {"passed": "cette date est passée", "today": "c'est aujourd'hui, pas encore passé",
+           "tomorrow": "c'est demain", "days": "dans {n} jours"},
+    "es": {"passed": "esa fecha ya pasó", "today": "es hoy, todavía no ha pasado",
+           "tomorrow": "es mañana", "days": "dentro de {n} días"},
+}
+
+MEMORY_LINE = {
+    "en": {
+        "happened": "- {text} (said {ago}, {said})",
+        "upcoming": "- {text} (said {ago}, {said}; due {due}: {due_rel})",
+        "upcoming_undated": "- {text} (said {ago}, {said}; coming up, no date given)",
+    },
+    "fr": {
+        "happened": "- {text} (dit {ago}, le {said})",
+        "upcoming": "- {text} (dit {ago}, le {said} ; prévu le {due} : {due_rel})",
+        "upcoming_undated": "- {text} (dit {ago}, le {said} ; à venir, sans date)",
+    },
+    "es": {
+        "happened": "- {text} (dicho {ago}, el {said})",
+        "upcoming": "- {text} (dicho {ago}, el {said}; previsto para el {due}: {due_rel})",
+        "upcoming_undated": "- {text} (dicho {ago}, el {said}; pendiente, sin fecha)",
+    },
+}
+
+
+def _lang(table, language):
+    return table.get(language, table["en"])
+
+
+def _day_month(d, language, today=None):
+    text = _lang(DAY_MONTH, language).format(
+        day=d.day, month=_lang(MONTHS, language)[d.month - 1]
+    )
+    if today is not None and d.year != today.year:
+        text += f" {d.year}"
+    return text
+
+
+def _part_of_day(hour):
+    if 5 <= hour < 12:
+        return "morning"
+    if 12 <= hour < 17:
+        return "afternoon"
+    if 17 <= hour < 21:
+        return "evening"
+    return "night"
+
+
+def time_block(now, language):
+    """Today's date, weekday and rough time of day, for the system prompt."""
+    return _lang(TIME_BLOCK, language).format(
+        weekday=_lang(WEEKDAYS, language)[now.weekday()],
+        date=_day_month(now.date(), language),
+        year=now.year,
+        part=_lang(PART_OF_DAY, language)[_part_of_day(now.hour)],
+    )
+
+
+def _ago(said, today, language):
+    words = _lang(AGO, language)
+    n = (today - said).days
+    if n <= 0:
+        return words["today"]
+    if n == 1:
+        return words["yesterday"]
+    if n < 14:
+        return words["days"].format(n=n)
+    if n < 60:
+        return words["weeks"].format(n=n // 7)
+    return words["months"].format(n=n // 30)
+
+
+def _due_rel(due, today, language):
+    words = _lang(DUE, language)
+    n = (due - today).days
+    if n < 0:
+        return words["passed"]
+    if n == 0:
+        return words["today"]
+    if n == 1:
+        return words["tomorrow"]
+    return words["days"].format(n=n)
+
+
+def _iso_date(value):
+    """A date from 'YYYY-MM-DD' (or a longer ISO timestamp), else None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+
+
+def normalize_recap(items, said):
+    """Recap items in one shape, whatever the model or an old row gave us.
+
+    Each becomes {"kind", "text", "said"} plus "due" for upcoming items.
+    `said` (an ISO date) is the conversation's date: it's filled in here,
+    not trusted to the model. A bare string — the old format — is treated
+    as something that happened.
+    """
+    out = []
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, str):
+            item = {"kind": "happened", "text": item}
+        if not isinstance(item, dict):
+            continue
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        kind = item.get("kind") if item.get("kind") in ("happened", "upcoming") else "happened"
+        entry = {"kind": kind, "text": text.strip(), "said": item.get("said") or said}
+        if kind == "upcoming":
+            due = _iso_date(item.get("due"))
+            entry["due"] = due.isoformat() if due else None
+        out.append(entry)
+    return out
+
 
 def _plain(content):
     """Pipecat stores content as a string or a list of blocks."""
@@ -1220,8 +1554,11 @@ def _plain(content):
         return " ".join(parts)
     return ""
 
-async def make_recap(messages, language):
-    """Three short things worth remembering, written at the end of a session."""
+async def make_recap(messages, language, now):
+    """Three short things worth remembering, written at the end of a session.
+
+    `now` is when the conversation happened, in the user's timezone.
+    """
     try:
         text = "\n".join(
             f"{m.get('role')}: {_plain(m.get('content'))}"
@@ -1234,7 +1571,11 @@ async def make_recap(messages, language):
         res = await RECAP_CLIENT.messages.create(
             model="claude-sonnet-4-6",
             max_tokens=300,
-            system=RECAP_INSTRUCTION.get(language, RECAP_INSTRUCTION["en"]),
+            system=_lang(RECAP_INSTRUCTION, language).format(
+                today=f"{_lang(WEEKDAYS, language)[now.weekday()]} "
+                f"{_day_month(now.date(), language)} {now.year}",
+                today_iso=now.date().isoformat(),
+            ),
             messages=[{"role": "user", "content": text}],
         )
         raw = "".join(
@@ -1244,22 +1585,32 @@ async def make_recap(messages, language):
         if start == -1 or end == -1:
             logger.warning(f"Recap wasn't JSON: {raw[:200]}")
             return []
-        lines = json.loads(raw[start : end + 1])
-        return [line for line in lines if isinstance(line, str)][:3]
+        items = json.loads(raw[start : end + 1])
+        return normalize_recap(items, now.date().isoformat())[:3]
     except Exception as e:
         logger.warning(f"Couldn't build recap: {e}")
         return []
 
-def recent_recap_lines(user_id, language, limit=3):
-    """The last few recap lines for this person, newest first."""
+# Recall filters on (user_id, persona) only. A persona name already implies
+# its language (names are unique, asserted above), so a language filter would
+# be redundant, and this matches the (user_id, persona, created_at) index.
+# Rows written before personas were recorded have persona NULL, which .eq()
+# never matches: they are left out rather than guessed at.
+
+def recent_recap_lines(user_id, persona, tz, limit=3):
+    """Remembered items from the last few sessions with this persona.
+
+    Newest session first. Each item carries the date it was said, and upcoming
+    items the date they were due (see normalize_recap).
+    """
     if not user_id:
         return []
     try:
         res = (
             supabase.table("sessions")
-            .select("recap")
+            .select("recap, created_at")
             .eq("user_id", user_id)
-            .eq("language", language)
+            .eq("persona", persona)
             .order("created_at", desc=True)
             .limit(limit)
             .execute()
@@ -1267,16 +1618,23 @@ def recent_recap_lines(user_id, language, limit=3):
     except Exception as e:
         logger.warning(f"Couldn't load recaps: {e}")
         return []
-    lines = []
+    items = []
     for row in res.data or []:
-        for line in row.get("recap") or []:
-            if isinstance(line, str):
-                lines.append(line)
-    return lines[:6]
+        said = None
+        try:
+            said = (
+                datetime.fromisoformat(row["created_at"]).astimezone(tz).date().isoformat()
+            )
+        except Exception:
+            pass
+        items.extend(
+            i for i in normalize_recap(row.get("recap"), said) if _iso_date(i["said"])
+        )
+    return items[:6]
 
 
-def has_history(user_id, language):
-    """Have they talked to us in this language before?"""
+def has_history(user_id, persona):
+    """Have they talked to this persona before?"""
     if not user_id:
         return False
     try:
@@ -1284,7 +1642,7 @@ def has_history(user_id, language):
             supabase.table("sessions")
             .select("id")
             .eq("user_id", user_id)
-            .eq("language", language)
+            .eq("persona", persona)
             .limit(1)
             .execute()
         )
@@ -1293,33 +1651,34 @@ def has_history(user_id, language):
         logger.warning(f"Couldn't check history: {e}")
         return False
 
-def memory_block(user_id, language):
-    """The last few recaps, as a block to append to the system prompt."""
-    if not user_id:
+
+def memory_block(items, language, now):
+    """Remembered items, each with when it was said, for the system prompt."""
+    if not items:
         return ""
-    try:
-        res = (
-            supabase.table("sessions")
-            .select("recap")
-            .eq("user_id", user_id)
-            .eq("language", language)
-            .order("created_at", desc=True)
-            .limit(3)
-            .execute()
-        )
-    except Exception as e:
-        logger.warning(f"Couldn't load recaps: {e}")
-        return ""
+    today = now.date()
     lines = []
-    for row in res.data or []:
-        for line in row.get("recap") or []:
-            if isinstance(line, str):
-                lines.append(line)
-    if not lines:
-        return ""
-    body = "\n".join(f"- {line}" for line in lines[:6])
-    template = MEMORY_BLOCK.get(language, MEMORY_BLOCK["en"])
-    return template.format(lines=body)
+    for item in items:
+        said = _iso_date(item["said"])
+        fields = {
+            "text": item["text"],
+            "ago": _ago(said, today, language),
+            "said": _day_month(said, language, today),
+        }
+        templates = _lang(MEMORY_LINE, language)
+        if item["kind"] == "upcoming":
+            due = _iso_date(item.get("due"))
+            if due:
+                lines.append(templates["upcoming"].format(
+                    **fields,
+                    due=_day_month(due, language, today),
+                    due_rel=_due_rel(due, today, language),
+                ))
+            else:
+                lines.append(templates["upcoming_undated"].format(**fields))
+        else:
+            lines.append(templates["happened"].format(**fields))
+    return _lang(MEMORY_BLOCK, language).format(lines="\n".join(lines))
 
 # Small per-language phrases slotted into the prompt templates above.
 # English is the fallback for any language missing here.
@@ -1351,8 +1710,13 @@ AGE_CLAUSE = {
 }
 
 def build_system_prompt(
-    language: str, gender: str, mode: str, cefr_level: str, age_range: str = None
-) -> str:    
+    language: str,
+    gender: str,
+    mode: str,
+    cefr_level: str,
+    age_range: str = None,
+    now: datetime = None,
+) -> str:
     """Compose the system prompt for one session.
 
     The character block says who the persona is and is shared by every mode;
@@ -1363,6 +1727,7 @@ def build_system_prompt(
     behavior = MODE_CONFIG[mode][language]["behavior"]
 
     extra = BOARD_RULES[language] if mode == "teacher" else MENTION_RULES[language]
+    behavior = behavior + TIME_RULES[language]
 
     if cefr_level:
         level_intro = LEVEL_INTRO_KNOWN.get(
@@ -1378,12 +1743,14 @@ def build_system_prompt(
     else:
         age_clause = ""
 
-    return "\n\n".join([character, behavior + extra]).format(
+    prompt = "\n\n".join([character, behavior + extra]).format(
         friend_name=persona["name"],
         bio=persona["bio"],
         age_clause=age_clause,
         level_intro=level_intro,
     )
+    # Appended after .format() so nothing in it is read as a placeholder.
+    return prompt + (time_block(now, language) if now else "")
 
    
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> None:
@@ -1400,7 +1767,8 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
 
     logger.info(
         f"Session settings — language: {session.language}, "
-        f"persona: {persona['name']}, mode: {session.mode}, level: {session.cefr}"
+        f"persona: {persona['name']}, mode: {session.mode}, level: {session.cefr}, "
+        f"local time: {session.started_wall:%Y-%m-%d %H:%M %Z}"
     )
 
     # Speech-to-Text service (ElevenLabs Scribe)
@@ -1416,6 +1784,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
         voice_id=persona["voice_id"],
     )
 
+    # What this persona remembers of this person, and whether they've met.
+    remembered = recent_recap_lines(session.user_id, session.persona, session.tz)
+    returning = has_history(session.user_id, session.persona)
+
     # LLM service (Claude)
     llm = AnthropicLLMService(
         api_key=os.getenv("ANTHROPIC_API_KEY"),
@@ -1427,7 +1799,8 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
                 session.mode,
                 session.cefr,
                 session.age_range,
-            ) + memory_block(session.user_id, session.language),
+                session.started_wall if session.knows_local_time else None,
+            ) + memory_block(remembered, session.language, session.started_wall),
         ),
     )
 
@@ -1466,9 +1839,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
         # triggers reaches the save in run_bot's finally.
         session.ended_by_idle_timeout = True
    
-    remembered = recent_recap_lines(session.user_id, session.language)
-    returning = has_history(session.user_id, session.language)
-    
     @worker.rtvi.event_handler("on_client_ready")
     async def on_client_ready(rtvi):
         bank = OPENERS.get(session.mode, {}).get(session.language, [])
@@ -1496,11 +1866,12 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
         session.saved = True
         duration = session.duration_seconds()
         logger.info(f"Saving session ({reason}), {duration}s")
-        recap = await make_recap(context.messages, session.language)
+        recap = await make_recap(context.messages, session.language, session.started_wall)
         try:
             supabase.table("sessions").insert({
                 "language": session.language,
                 "user_id": session.user_id,
+                "persona": session.persona,
                 "transcript": context.messages,
                 "mode": session.mode,
                 "recap": recap,

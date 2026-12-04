@@ -8,6 +8,7 @@ dependencies = [
     "pipecat-ai[anthropic,cartesia,daily,deepgram,elevenlabs,openai,runner,silero,webrtc]>=1.4.0",
     "pipecatcloud",
     "supabase>=2.31.0",
+    "tzdata>=2026.6",
 ]
 
 [dependency-groups]

@@ -782,6 +782,9 @@ export default function App() {
       mode,
       cefr_level: profile?.levels?.[language] ?? null,
       age_range: profile?.age_range ?? null,
+      // IANA name, e.g. "Europe/Paris": the persona's sense of today and
+      // time of day. The bot falls back to New York if it doesn't know it.
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     };
 
     if (!USE_CLOUD) {
